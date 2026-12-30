@@ -44,6 +44,7 @@ A tiny ESP32-S3 quadcopter that flies itself — camera-based position hold, cus
 ## Design docs
 
 - [docs/motor-driver.md](docs/motor-driver.md) — the custom Si2302 driver: why unidirectional, per-channel wiring, power tree, bring-up procedure.
+- [docs/flight-plan.md](docs/flight-plan.md) — camera config (down-facing optical flow), control architecture, flight modes, capability roadmap, flying progression, thrust budget.
 
 ## Control architecture (target)
 
