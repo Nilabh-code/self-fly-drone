@@ -45,6 +45,21 @@ motor (+) ── Battery (+)
 
 1N4148 is a small-signal diode (200mA continuous) — marginal for motor back-EMF spikes but it will survive first tests on toy motors. **Upgrade path:** SS14 or 1N5819 Schottky across each motor when available (~₹2 each).
 
+## Reference build
+
+Max Imagination's "Tiny Brushed Motor Drivers with MOSFETs" (youtu.be/xW2Nwg_RX84) builds the identical topology — his unidirectional 4CH uses SI2300, and the video explicitly lists **Si2302 as a drop-in alternative** (ours). His project files (schematics + gerbers): https://drive.google.com/drive/folders/1oVloU0cYI_C_ffYhnXVZN4yCtFmBOQBR — grab the 4CH schematic if we want a visual while soldering.
+
+Driver specs from that build (applies to ours too): 2–12V supply (1–3S), up to ~3A per channel, logic-level signal, near-zero idle draw. Perfect for our 1S pack + toy motors.
+
+## Troubleshooting cheat sheet (from the reference video)
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Driver board overheats | motor stall current exceeds ~3A | check motor stall draw; stay within rating |
+| MOSFET dead on arrival | flyback diode installed backward | multimeter diode-test mode: diode should "beep" one way only; re-check polarity before powering |
+| Motor ignores signal | bad signal source, or gate resistor too strong | keep gate pulldown 5–20k (ours is 10k ✓); verify PWM pin actually toggles |
+| Motor runs with no signal | MOSFET drain-source shorted, or floating gate | replace MOSFET; verify 10k pulldown is soldered and gate isn't floating |
+
 ## Bring-up procedure (per channel, before anything flies)
 
 1. Solder one channel on the perfboard; verify no solder bridges with a multimeter (continuity gate↔source should be OPEN, drain↔source OPEN).
