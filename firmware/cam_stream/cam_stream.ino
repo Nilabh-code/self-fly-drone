@@ -1,25 +1,27 @@
 // ============================================================
-// Self Fly Drone — firmware v4: WiFi video streaming
+// Self Fly Drone — firmware v4.1: WiFi video + COLOR negotiation
 // Board : ESP32-S3-WROOM-1 N16R8 CAM (Freenove FNK0085 clone)
 //
 // The drone joins your home WiFi (STA mode) and serves live video
 // on the LAN — any device on the same network can watch:
 //
 //   http://<drone-ip>/          live view page + size buttons
-//   http://<drone-ip>/stream    MJPEG (software JPEG, grayscale)
+//   http://<drone-ip>/stream    MJPEG (software JPEG, on-device)
 //   http://<drone-ip>/frame     single JPEG snapshot
 //   http://<drone-ip>/size?name=qqvga|qvga|vga
 //   http://<drone-ip>/stats     JSON status
 //
-// The sensor has no JPEG encoder, so frames are grayscale raw and
-// encoded on-device with JPEGENC (bitbank2).
+// Pixel format: negotiated at boot — YUV422 -> RGB565 -> GRAYSCALE.
+// The GC2145 has no hardware JPEG encoder, so frames are encoded on
+// the ESP32-S3 with JPEGENC (bitbank2). Runtime switch over serial:
+//   FMT yuv422|rgb565|gray
 //
 // WiFi credentials live in config.h (gitignored) — see
 // config.h.example. If STA join fails, the board falls back to its
 // own AP ("SelfFlyDrone" / "flydrone123", http://192.168.4.1).
 //
-// Serial (UART0 @ 921600) keeps the v3 control protocol:
-//   PING / INFO / SIZE <name> / STREAM / STOP / WIFI
+// Serial (UART0 @ 921600) control protocol:
+//   PING / INFO / WIFI / SIZE <name> / FMT <fmt> / STREAM / STOP
 //
 // Build:
 //   arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" .
@@ -59,6 +61,8 @@ static int g_w = 0, g_h = 0;
 static uint32_t g_pid = 0;
 static bool g_serial_streaming = false;
 static bool g_wifi_sta = false;
+static pixformat_t g_pixfmt = PIXFORMAT_GRAYSCALE;
+static framesize_t g_cur_fs = FRAMESIZE_QVGA;
 
 struct SizeEntry {
   framesize_t fs;
@@ -70,10 +74,32 @@ static const SizeEntry SIZES[] = {
     {FRAMESIZE_QVGA,  "qvga",  320, 240},
     {FRAMESIZE_VGA,   "vga",   640, 480},
 };
-#define MAX_JPEG ((640 * 480) + 8192)  // VGA worst case, allocated once
+// worst-case JPEG for VGA color input + slack
+#define MAX_JPEG ((640 * 480 * 2) + 16384)
 
-// ---- camera init (grayscale; this sensor has no JPEG encoder) ----
-static bool init_camera_at(framesize_t size, int w, int h) {
+static const char *fmt_name(pixformat_t f) {
+  switch (f) {
+    case PIXFORMAT_YUV422:    return "yuv422";
+    case PIXFORMAT_RGB565:    return "rgb565";
+    case PIXFORMAT_GRAYSCALE: return "gray";
+    default:                  return "?";
+  }
+}
+
+static int fmt_bytes_per_pixel(pixformat_t f) {
+  return (f == PIXFORMAT_RGB565 || f == PIXFORMAT_YUV422) ? 2 : 1;
+}
+
+static uint8_t fmt_jpege_type(pixformat_t f) {
+  switch (f) {
+    case PIXFORMAT_RGB565: return JPEGE_PIXEL_RGB565;
+    case PIXFORMAT_YUV422: return JPEGE_PIXEL_YUV422;
+    default:               return JPEGE_PIXEL_GRAYSCALE;
+  }
+}
+
+// ---- camera init ----
+static bool init_camera_at(framesize_t size, int w, int h, pixformat_t fmt) {
   esp_camera_deinit();
   delay(100);
 
@@ -97,7 +123,7 @@ static bool init_camera_at(framesize_t size, int w, int h) {
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_GRAYSCALE;
+  config.pixel_format = fmt;
   config.grab_mode = CAMERA_GRAB_LATEST;
   config.frame_size = size;
   config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -105,20 +131,29 @@ static bool init_camera_at(framesize_t size, int w, int h) {
 
   esp_err_t rc = esp_camera_init(&config);
   if (rc != ESP_OK) {
-    Serial.printf("ERR INIT %s @ %dx%d: %s\n",
-                  rc == ESP_ERR_NOT_SUPPORTED ? "NOT_SUPPORTED" : esp_err_to_name(rc),
-                  w, h);
+    Serial.printf("ERR INIT %s @ %dx%d: %s\n", fmt_name(fmt), w, h,
+                  rc == ESP_ERR_NOT_SUPPORTED ? "NOT_SUPPORTED"
+                                              : esp_err_to_name(rc));
     return false;
   }
   sensor_t *s = esp_camera_sensor_get();
   g_pid = s ? s->id.PID : 0;
+  g_pixfmt = fmt;
+  g_cur_fs = size;
   g_w = w;
   g_h = h;
   g_ready = true;
   return true;
 }
 
-// ---- on-device JPEG encoder (JPEGENC, grayscale) ----
+// color-first negotiation at boot
+static bool init_camera_ladder() {
+  if (init_camera_at(FRAMESIZE_QVGA, 320, 240, PIXFORMAT_YUV422)) return true;
+  if (init_camera_at(FRAMESIZE_QVGA, 320, 240, PIXFORMAT_RGB565)) return true;
+  return init_camera_at(FRAMESIZE_QVGA, 320, 240, PIXFORMAT_GRAYSCALE);
+}
+
+// ---- on-device JPEG encoder (JPEGENC) ----
 static JPEGENC jpgenc;
 static uint8_t *jpg_buf = nullptr;
 static SemaphoreHandle_t jpg_mutex = nullptr;
@@ -126,12 +161,15 @@ static SemaphoreHandle_t jpg_mutex = nullptr;
 static size_t encode_frame_jpeg(camera_fb_t *fb) {
   // caller must hold jpg_mutex
   JPEGENCODE enc;
+  int bpp = fmt_bytes_per_pixel(g_pixfmt);
+  uint8_t subs = (g_pixfmt == PIXFORMAT_GRAYSCALE) ? JPEGE_SUBSAMPLE_444
+                                                   : JPEGE_SUBSAMPLE_420;
   if (jpgenc.open(jpg_buf, MAX_JPEG) != JPEGE_SUCCESS) return 0;
-  if (jpgenc.encodeBegin(&enc, fb->width, fb->height,
-                         JPEGE_PIXEL_GRAYSCALE, JPEGE_SUBSAMPLE_444,
-                         JPEGE_Q_MED) != JPEGE_SUCCESS)
+  if (jpgenc.encodeBegin(&enc, fb->width, fb->height, fmt_jpege_type(g_pixfmt),
+                         subs, JPEGE_Q_MED) != JPEGE_SUCCESS)
     return 0;
-  if (jpgenc.addFrame(&enc, fb->buf, fb->width) != JPEGE_SUCCESS) return 0;
+  if (jpgenc.addFrame(&enc, fb->buf, fb->width * bpp) != JPEGE_SUCCESS)
+    return 0;
   size_t len = jpgenc.close();  // returns total JPEG size
   return (len > 0 && len <= (size_t)MAX_JPEG) ? len : 0;
 }
@@ -173,7 +211,7 @@ static const char INDEX_HTML[] =
     "<h3 style='margin:6px'>Self Fly Drone — live</h3>"
     "<img src='/stream' style='max-width:96%;border:2px solid #444;"
     "image-rendering:pixelated'>"
-    "<p style='color:#666'>grayscale MJPEG, software JPEG on the ESP32-S3</p>"
+    "<p style='color:#666'>software JPEG on the ESP32-S3</p>"
     "<p>"
     "<button onclick=\"location='/size?name=qqvga'\">QQVGA 160x120</button> "
     "<button onclick=\"location='/size?name=qvga'\">QVGA 320x240</button> "
@@ -181,7 +219,7 @@ static const char INDEX_HTML[] =
     "</p><p id='s' style='color:#888'></p>"
     "<script>fetch('/stats').then(r=>r.json()).then(j=>{"
     "document.getElementById('s').textContent="
-    "'ip '+j.ip+(j.sta?' (STA)':' (AP fallback)')+' — '+j.w+'x'+j.h;"
+    "'ip '+j.ip+(j.sta?' (STA)':' (AP)')+' — '+j.w+'x'+j.h+' '+j.fmt;"
     "}).catch(()=>{});</script></body></html>";
 
 static void handle_index() {
@@ -252,7 +290,7 @@ static void handle_size() {
   for (unsigned i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++) {
     if (name == SIZES[i].name) {
       g_serial_streaming = false;
-      bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h);
+      bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h, g_pixfmt);
       server.send(ok ? 200 : 500, "text/plain",
                   ok ? ("OK " + name) : ("ERR " + name));
       return;
@@ -264,15 +302,16 @@ static void handle_size() {
 static void handle_stats() {
   String ip = g_wifi_sta ? WiFi.localIP().toString()
                          : WiFi.softAPIP().toString();
-  char buf[160];
+  char buf[192];
   snprintf(buf, sizeof(buf),
            "{\"ip\":\"%s\",\"sta\":%d,\"w\":%d,\"h\":%d,\"pid\":%04X,"
-           "\"ready\":%d}",
-           ip.c_str(), g_wifi_sta ? 1 : 0, g_w, g_h, g_pid, g_ready ? 1 : 0);
+           "\"fmt\":\"%s\",\"ready\":%d}",
+           ip.c_str(), g_wifi_sta ? 1 : 0, g_w, g_h, g_pid,
+           fmt_name(g_pixfmt), g_ready ? 1 : 0);
   server.send(200, "application/json", buf);
 }
 
-// ---- serial frame protocol (v3, kept for control/fallback) ----
+// ---- serial frame protocol (raw frames, kept for fallback) ----
 static void send_serial_frame() {
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) return;
@@ -297,19 +336,32 @@ static void handle_serial_cmd(char *c) {
   if (!strcmp(c, "PING")) {
     Serial.println("PONG");
   } else if (!strcmp(c, "INFO")) {
-    Serial.printf("INFO pid=%04X w=%d h=%d bytes=%d ready=%d\n",
-                  g_pid, g_w, g_h, g_w * g_h, g_ready);
+    Serial.printf("INFO pid=%04X w=%d h=%d fmt=%s ready=%d\n",
+                  g_pid, g_w, g_h, fmt_name(g_pixfmt), g_ready);
   } else if (!strcmp(c, "WIFI")) {
     if (g_wifi_sta)
       Serial.printf("WIFI sta ip=%s\n", WiFi.localIP().toString().c_str());
     else
       Serial.printf("WIFI ap ip=%s\n", WiFi.softAPIP().toString().c_str());
+  } else if (!strncmp(c, "FMT ", 4)) {
+    const char *name = c + 4;
+    pixformat_t fmt;
+    if (!strcmp(name, "yuv422"))      fmt = PIXFORMAT_YUV422;
+    else if (!strcmp(name, "rgb565")) fmt = PIXFORMAT_RGB565;
+    else if (!strcmp(name, "gray"))   fmt = PIXFORMAT_GRAYSCALE;
+    else {
+      Serial.println("ERR FMT unknown (yuv422|rgb565|gray)");
+      return;
+    }
+    g_serial_streaming = false;
+    bool ok = init_camera_at(g_cur_fs, g_w, g_h, fmt);
+    Serial.printf("%s FMT %s %dx%d\n", ok ? "OK" : "ERR", name, g_w, g_h);
   } else if (!strncmp(c, "SIZE ", 5)) {
     const char *name = c + 5;
     for (unsigned i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++) {
       if (!strcmp(name, SIZES[i].name)) {
         g_serial_streaming = false;
-        bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h);
+        bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h, g_pixfmt);
         Serial.printf("%s SIZE %s %dx%d\n", ok ? "OK" : "ERR", name,
                       SIZES[i].w, SIZES[i].h);
         return;
@@ -334,7 +386,7 @@ static void handle_serial_cmd(char *c) {
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(600);
-  Serial.println("BOOT v4 wifi-video");
+  Serial.println("BOOT v4.1 wifi-video color-negotiation");
 
   pinMode(2, OUTPUT);  // heartbeat LED
 
@@ -348,15 +400,15 @@ void setup() {
     }
   }
 
-  // QVGA grayscale default — good balance of fps and detail
-  if (!init_camera_at(FRAMESIZE_QVGA, 320, 240)) {
+  if (!init_camera_ladder()) {
     Serial.println("ERR camera init failed — check FPC seating");
     while (true) {
       digitalWrite(2, !digitalRead(2));
       delay(100);
     }
   }
-  Serial.printf("READY pid=%04X 320x240 gray\n", g_pid);
+  Serial.printf("READY pid=%04X %dx%d %s\n", g_pid, g_w, g_h,
+                fmt_name(g_pixfmt));
 
   wifi_start();
 
@@ -374,9 +426,8 @@ unsigned long last_wifi_check = 0;
 void loop() {
   server.handleClient();
 
-  // keep STA alive; if the link drops permanently, note it (AP fallback
-  // only engages at boot — a mid-run router reboot recovers on its own
-  // via ESP32 auto-reconnect)
+  // keep STA alive (AP fallback only engages at boot; ESP32 auto-reconnect
+  // handles transient router drops)
   if (g_wifi_sta && WiFi.status() != WL_CONNECTED &&
       millis() - last_wifi_check > 30000) {
     last_wifi_check = millis();
