@@ -1,22 +1,32 @@
 // ============================================================
-// Self Fly Drone — live camera stream (bring-up test #1)
-// Board : ESP32-S3-WROOM-1 N16R8 CAM board (Freenove FNK0085 clone)
-// Pinout: verified — see docs/board-pinout.md
+// Self Fly Drone — firmware v3: SERIAL FRAME PROTOCOL
+// Board : ESP32-S3-WROOM-1 N16R8 CAM (Freenove FNK0085 clone)
 //
-// Usage:
-//   board becomes WiFi AP "SelfFlyDrone" (pass: flydrone123)
-//   connect phone/laptop to that AP → open http://192.168.4.1
-//   live JPEG stream at /stream, index page at /
+// Architecture: the laptop is the vision computer over USB.
+// No WiFi, no httpd — the drone talks raw frames over UART0.
+//
+// UART0 @ 921600 8N1. Commands are ASCII lines from the laptop;
+// frames flow drone→laptop as binary:
+//
+//   [0xA5][0x5A][uint32 LE length][payload][uint16 LE checksum]
+//
+//   checksum = (sum of payload bytes) & 0xFFFF
+//
+// Commands (laptop → drone):
+//   PING            → "PONG"
+//   INFO            → "INFO pid=<hex> w=<n> h=<n> bytes=<n> ready=<n>"
+//   SIZE qqvga|qvga|vga → re-init camera grayscale at that size
+//   STREAM          → "STREAMING", then frames flow continuously
+//   STOP            → "STOPPED"
 //
 // Build:
 //   arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" .
 // ============================================================
 
 #include "esp_camera.h"
-#include <WiFi.h>
-#include "esp_http_server.h"
+#include <string.h>
 
-// ---- camera DVP pins (Freenove ESP32-S3 CAM clone, 3-source verified) ----
+// ---- camera DVP pins (Freenove ESP32-S3 CAM clone, verified) ----
 #define PWDN_GPIO_NUM   -1
 #define RESET_GPIO_NUM  -1
 #define XCLK_GPIO_NUM   15
@@ -34,79 +44,29 @@
 #define HREF_GPIO_NUM   7
 #define PCLK_GPIO_NUM   13
 
-// reserved, never use for peripherals:
-//   26-32 flash, 33-37 octal PSRAM, 19/20 native USB, 43/44 UART0, 0 BOOT btn
+#define SERIAL_BAUD 921600
 
-static const char AP_SSID[] = "SelfFlyDrone";
-static const char AP_PASS[] = "flydrone123";
+// ---- active camera state ----
+static bool g_ready = false;
+static int g_w = 0, g_h = 0;
+static uint32_t g_pid = 0;
+static bool g_streaming = false;
 
-static httpd_handle_t stream_httpd = NULL;
+struct SizeEntry {
+  framesize_t fs;
+  const char *name;
+  int w, h;
+};
+static const SizeEntry SIZES[] = {
+    {FRAMESIZE_QQVGA, "qqvga", 160, 120},
+    {FRAMESIZE_QVGA,  "qvga",  320, 240},
+    {FRAMESIZE_VGA,   "vga",   640, 480},
+};
 
-// ---- MJPEG stream handler ----
-static esp_err_t stream_handler(httpd_req_t *req) {
-  static const char part_head[] =
-      "--frame\r\n"
-      "Content-Type: image/jpeg\r\n"
-      "Content-Length: %u\r\n"
-      "\r\n";
-  char part_buf[64];
-  esp_err_t res = ESP_OK;
-
-  res = httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
-  if (res != ESP_OK) return res;
-
-  while (true) {
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) {
-      Serial.println("capture failed");
-      res = ESP_FAIL;
-    } else {
-      size_t hlen = snprintf(part_buf, sizeof(part_buf), part_head, (unsigned)fb->len);
-      res = httpd_resp_send_chunk(req, part_buf, hlen);
-      if (res == ESP_OK) res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
-      esp_camera_fb_return(fb);
-    }
-    if (res != ESP_OK) break;
-  }
-  httpd_resp_send_chunk(req, NULL, 0);
-  return res;
-}
-
-// ---- index page ----
-static const char INDEX_HTML[] =
-    "<!DOCTYPE html><html><head><title>Self Fly Drone</title></head>"
-    "<body style='background:#111;color:#eee;font-family:monospace;text-align:center'>"
-    "<h2>Self Fly Drone</h2><p>ESP32-S3 camera stream</p>"
-    "<img src='/stream' style='max-width:100%;border:2px solid #444'>"
-    "</body></html>";
-
-static esp_err_t index_handler(httpd_req_t *req) {
-  httpd_resp_set_type(req, "text/html");
-  return httpd_resp_send(req, INDEX_HTML, HTTPD_RESP_USE_STRLEN);
-}
-
-static void startCameraServer() {
-  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-  config.server_port = 80;
-  config.stack_size = 8192;
-  httpd_handle_t server = NULL;
-  if (httpd_start(&server, &config) != ESP_OK) {
-    Serial.println("httpd_start FAILED");
-    return;
-  }
-  httpd_uri_t index_uri = {"/", HTTP_GET, index_handler, NULL};
-  httpd_uri_t stream_uri = {"/stream", HTTP_GET, stream_handler, NULL};
-  httpd_register_uri_handler(server, &index_uri);
-  httpd_register_uri_handler(server, &stream_uri);
-  stream_httpd = server;
-}
-
-void setup() {
-  Serial.begin(115200);
-  delay(800);
-  Serial.println("\n=== Self Fly Drone - camera stream bring-up ===");
-
-  pinMode(2, OUTPUT);  // onboard LED = heartbeat
+// ---- camera init (grayscale; this sensor has no JPEG encoder) ----
+static bool init_camera_at(framesize_t size, int w, int h) {
+  esp_camera_deinit();
+  delay(100);
 
   camera_config_t config = {};
   config.ledc_channel = LEDC_CHANNEL_0;
@@ -128,34 +88,125 @@ void setup() {
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_JPEG;
+  config.pixel_format = PIXFORMAT_GRAYSCALE;  // raw-only sensor
   config.grab_mode = CAMERA_GRAB_LATEST;
-  config.frame_size = FRAMESIZE_VGA;        // 640x480 — stream + future optical flow
-  config.fb_location = CAMERA_FB_IN_PSRAM;  // 8MB PSRAM
-  config.fb_count = 2;                      // double buffer = smooth stream
-  config.jpeg_quality = 12;
+  config.frame_size = size;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.fb_count = 2;
 
   esp_err_t rc = esp_camera_init(&config);
   if (rc != ESP_OK) {
-    Serial.printf("esp_camera_init FAILED: %s\n", esp_err_to_name(rc));
-    Serial.println("check: camera FPC fully seated (contacts down?), orientation per docs/board-pinout.md");
-    while (true) { digitalWrite(2, !digitalRead(2)); delay(100); }  // fast error blink
+    Serial.printf("ERR INIT %s @ %dx%d: %s\n",
+                  rc == ESP_ERR_NOT_SUPPORTED ? "NOT_SUPPORTED" : esp_err_to_name(rc),
+                  w, h);
+    return false;
   }
-  Serial.println("camera init OK");
-
   sensor_t *s = esp_camera_sensor_get();
-  if (s) Serial.printf("sensor PID: 0x%04X\n", s->id.PID);
+  g_pid = s ? s->id.PID : 0;
+  g_w = w;
+  g_h = h;
+  g_ready = true;
+  return true;
+}
 
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  Serial.printf("WiFi AP '%s' started\n", AP_SSID);
-  Serial.printf("connect to it, then open http://%s\n", WiFi.softAPIP().toString().c_str());
+// ---- one frame over the wire ----
+static void send_frame() {
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) return;
 
-  startCameraServer();
-  Serial.println("stream server up:  /  and  /stream");
+  uint8_t hdr[8];
+  uint32_t len = fb->len;
+  hdr[0] = 0xA5;
+  hdr[1] = 0x5A;
+  hdr[2] = len & 0xFF;
+  hdr[3] = (len >> 8) & 0xFF;
+  hdr[4] = (len >> 16) & 0xFF;
+  hdr[5] = (len >> 24) & 0xFF;
+  uint16_t csum = 0;
+  for (uint32_t i = 0; i < len; i++) csum += fb->buf[i];
+  hdr[6] = csum & 0xFF;
+  hdr[7] = (csum >> 8) & 0xFF;
+
+  Serial.write(hdr, 8);
+  Serial.write(fb->buf, len);
+  esp_camera_fb_return(fb);
+}
+
+// ---- command handling ----
+static void handle_cmd(char *c) {
+  if (!strcmp(c, "PING")) {
+    Serial.println("PONG");
+  } else if (!strcmp(c, "INFO")) {
+    Serial.printf("INFO pid=%04X w=%d h=%d bytes=%d ready=%d\n",
+                  g_pid, g_w, g_h, g_w * g_h, g_ready);
+  } else if (!strncmp(c, "SIZE ", 5)) {
+    const char *name = c + 5;
+    for (unsigned i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++) {
+      if (!strcmp(name, SIZES[i].name)) {
+        g_streaming = false;
+        if (init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h)) {
+          Serial.printf("OK SIZE %s %dx%d\n", SIZES[i].name, SIZES[i].w, SIZES[i].h);
+        } else {
+          Serial.printf("ERR SIZE %s\n", SIZES[i].name);
+        }
+        return;
+      }
+    }
+    Serial.println("ERR SIZE unknown (qqvga|qvga|vga)");
+  } else if (!strcmp(c, "STREAM")) {
+    if (!g_ready) {
+      Serial.println("ERR camera not ready");
+      return;
+    }
+    g_streaming = true;
+    Serial.println("STREAMING");
+  } else if (!strcmp(c, "STOP")) {
+    g_streaming = false;
+    Serial.println("STOPPED");
+  } else if (c[0]) {
+    Serial.println("ERR UNKNOWN");
+  }
+}
+
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  delay(600);
+  Serial.println("BOOT v3 serial-protocol");
+
+  pinMode(2, OUTPUT);  // heartbeat LED
+
+  // QQVGA grayscale: 19,200 bytes/frame ≈ 4.8 fps at 921600 baud
+  if (!init_camera_at(FRAMESIZE_QQVGA, 160, 120)) {
+    Serial.println("ERR camera init failed — check FPC seating");
+    while (true) {
+      digitalWrite(2, !digitalRead(2));
+      delay(100);
+    }
+  }
+  Serial.printf("READY pid=%04X 160x120 gray\n", g_pid);
 }
 
 void loop() {
+  // drain any pending commands first (line-buffered)
+  static char cmd[32];
+  static int cmdlen = 0;
+  while (Serial.available() > 0) {
+    char ch = (char)Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      if (cmdlen > 0) {
+        cmd[cmdlen] = 0;
+        handle_cmd(cmd);
+        cmdlen = 0;
+      }
+    } else if (cmdlen < (int)sizeof(cmd) - 1) {
+      cmd[cmdlen++] = ch;
+    }
+  }
+
+  if (g_streaming && g_ready) {
+    send_frame();
+  }
+
   digitalWrite(2, !digitalRead(2));  // heartbeat
-  delay(500);
+  delay(1);
 }

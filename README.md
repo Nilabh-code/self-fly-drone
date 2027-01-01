@@ -49,7 +49,8 @@ A tiny ESP32-S3 quadcopter that flies itself — camera-based position hold, cus
 
 ## Firmware
 
-- [firmware/cam_stream/](firmware/cam_stream/) — bring-up test #1: live MJPEG stream over WiFi AP ("SelfFlyDrone"). Build: `arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" firmware/cam_stream`
+- [firmware/cam_stream/](firmware/cam_stream/) — v3 **serial frame protocol**: camera + UART0 @ 921600 binary frame streaming (no WiFi/httpd — laptop is the vision computer over USB). Commands: PING/INFO/SIZE/STREAM/STOP. Build: `arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" firmware/cam_stream`
+- [tools/live_view.py](tools/live_view.py) — laptop-side relay: serial frames → MJPEG for the browser at http://localhost:8361. Owns /dev/ttyACM0 (stop before re-flashing).
 
 ## Control architecture (target)
 
