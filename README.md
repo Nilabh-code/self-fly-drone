@@ -45,6 +45,11 @@ A tiny ESP32-S3 quadcopter that flies itself — camera-based position hold, cus
 
 - [docs/motor-driver.md](docs/motor-driver.md) — the custom Si2302 driver: why unidirectional, per-channel wiring, power tree, bring-up procedure.
 - [docs/flight-plan.md](docs/flight-plan.md) — camera config (down-facing optical flow), control architecture, flight modes, capability roadmap, flying progression, thrust budget.
+- [docs/board-pinout.md](docs/board-pinout.md) — ESP32-S3 CAM board (Freenove FNK0085 clone) camera/microSD/reserved pin map + verified build settings.
+
+## Firmware
+
+- [firmware/cam_stream/](firmware/cam_stream/) — bring-up test #1: live MJPEG stream over WiFi AP ("SelfFlyDrone"). Build: `arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" firmware/cam_stream`
 
 ## Control architecture (target)
 
