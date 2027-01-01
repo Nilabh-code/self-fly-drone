@@ -1,0 +1,8 @@
+# WiFi credentials — never commit
+firmware/cam_stream/config.h
+
+# build artifacts
+build/
+*.elf
+*.bin
+*.map

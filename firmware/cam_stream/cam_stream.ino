@@ -1,30 +1,35 @@
 // ============================================================
-// Self Fly Drone — firmware v3: SERIAL FRAME PROTOCOL
+// Self Fly Drone — firmware v4: WiFi video streaming
 // Board : ESP32-S3-WROOM-1 N16R8 CAM (Freenove FNK0085 clone)
 //
-// Architecture: the laptop is the vision computer over USB.
-// No WiFi, no httpd — the drone talks raw frames over UART0.
+// The drone joins your home WiFi (STA mode) and serves live video
+// on the LAN — any device on the same network can watch:
 //
-// UART0 @ 921600 8N1. Commands are ASCII lines from the laptop;
-// frames flow drone→laptop as binary:
+//   http://<drone-ip>/          live view page + size buttons
+//   http://<drone-ip>/stream    MJPEG (software JPEG, grayscale)
+//   http://<drone-ip>/frame     single JPEG snapshot
+//   http://<drone-ip>/size?name=qqvga|qvga|vga
+//   http://<drone-ip>/stats     JSON status
 //
-//   [0xA5][0x5A][uint32 LE length][payload][uint16 LE checksum]
+// The sensor has no JPEG encoder, so frames are grayscale raw and
+// encoded on-device with JPEGENC (bitbank2).
 //
-//   checksum = (sum of payload bytes) & 0xFFFF
+// WiFi credentials live in config.h (gitignored) — see
+// config.h.example. If STA join fails, the board falls back to its
+// own AP ("SelfFlyDrone" / "flydrone123", http://192.168.4.1).
 //
-// Commands (laptop → drone):
-//   PING            → "PONG"
-//   INFO            → "INFO pid=<hex> w=<n> h=<n> bytes=<n> ready=<n>"
-//   SIZE qqvga|qvga|vga → re-init camera grayscale at that size
-//   STREAM          → "STREAMING", then frames flow continuously
-//   STOP            → "STOPPED"
+// Serial (UART0 @ 921600) keeps the v3 control protocol:
+//   PING / INFO / SIZE <name> / STREAM / STOP / WIFI
 //
 // Build:
 //   arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi" .
 // ============================================================
 
 #include "esp_camera.h"
-#include <string.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <JPEGENC.h>
+#include "config.h"
 
 // ---- camera DVP pins (Freenove ESP32-S3 CAM clone, verified) ----
 #define PWDN_GPIO_NUM   -1
@@ -45,12 +50,15 @@
 #define PCLK_GPIO_NUM   13
 
 #define SERIAL_BAUD 921600
+#define AP_FALLBACK_SSID "SelfFlyDrone"
+#define AP_FALLBACK_PASS "flydrone123"
 
-// ---- active camera state ----
+// ---- state ----
 static bool g_ready = false;
 static int g_w = 0, g_h = 0;
 static uint32_t g_pid = 0;
-static bool g_streaming = false;
+static bool g_serial_streaming = false;
+static bool g_wifi_sta = false;
 
 struct SizeEntry {
   framesize_t fs;
@@ -62,6 +70,7 @@ static const SizeEntry SIZES[] = {
     {FRAMESIZE_QVGA,  "qvga",  320, 240},
     {FRAMESIZE_VGA,   "vga",   640, 480},
 };
+#define MAX_JPEG ((640 * 480) + 8192)  // VGA worst case, allocated once
 
 // ---- camera init (grayscale; this sensor has no JPEG encoder) ----
 static bool init_camera_at(framesize_t size, int w, int h) {
@@ -88,7 +97,7 @@ static bool init_camera_at(framesize_t size, int w, int h) {
   config.pin_pwdn = PWDN_GPIO_NUM;
   config.pin_reset = RESET_GPIO_NUM;
   config.xclk_freq_hz = 20000000;
-  config.pixel_format = PIXFORMAT_GRAYSCALE;  // raw-only sensor
+  config.pixel_format = PIXFORMAT_GRAYSCALE;
   config.grab_mode = CAMERA_GRAB_LATEST;
   config.frame_size = size;
   config.fb_location = CAMERA_FB_IN_PSRAM;
@@ -109,11 +118,164 @@ static bool init_camera_at(framesize_t size, int w, int h) {
   return true;
 }
 
-// ---- one frame over the wire ----
-static void send_frame() {
+// ---- on-device JPEG encoder (JPEGENC, grayscale) ----
+static JPEGENC jpgenc;
+static uint8_t *jpg_buf = nullptr;
+static SemaphoreHandle_t jpg_mutex = nullptr;
+
+static size_t encode_frame_jpeg(camera_fb_t *fb) {
+  // caller must hold jpg_mutex
+  JPEGENCODE enc;
+  if (jpgenc.open(jpg_buf, MAX_JPEG) != JPEGE_SUCCESS) return 0;
+  if (jpgenc.encodeBegin(&enc, fb->width, fb->height,
+                         JPEGE_PIXEL_GRAYSCALE, JPEGE_SUBSAMPLE_444,
+                         JPEGE_Q_MED) != JPEGE_SUCCESS)
+    return 0;
+  if (jpgenc.addFrame(&enc, fb->buf, fb->width) != JPEGE_SUCCESS) return 0;
+  size_t len = jpgenc.close();  // returns total JPEG size
+  return (len > 0 && len <= (size_t)MAX_JPEG) ? len : 0;
+}
+
+// ---- WiFi: STA on home network, AP fallback ----
+static void wifi_start() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);  // avoid modem-sleep latency on the video stream
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("WIFI: joining ");
+  Serial.println(WIFI_SSID);
+
+  int tries = 0;
+  while (WiFi.status() != WL_CONNECTED && tries < 40) {
+    delay(500);
+    tries++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    g_wifi_sta = true;
+    Serial.printf("WIFI: STA connected ip=%s\n",
+                  WiFi.localIP().toString().c_str());
+  } else {
+    Serial.println("WIFI: STA failed -> AP fallback");
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(AP_FALLBACK_SSID, AP_FALLBACK_PASS);
+    Serial.printf("WIFI: AP fallback ssid=%s ip=%s\n", AP_FALLBACK_SSID,
+                  WiFi.softAPIP().toString().c_str());
+  }
+}
+
+// ---- HTTP ----
+static WebServer server(80);
+
+static const char INDEX_HTML[] =
+    "<!DOCTYPE html><html><head><meta name=viewport content='width=device-width,"
+    "initial-scale=1'><title>Self Fly Drone</title></head>"
+    "<body style='background:#111;color:#eee;font-family:monospace;"
+    "text-align:center;margin:0;padding:8px'>"
+    "<h3 style='margin:6px'>Self Fly Drone — live</h3>"
+    "<img src='/stream' style='max-width:96%;border:2px solid #444;"
+    "image-rendering:pixelated'>"
+    "<p style='color:#666'>grayscale MJPEG, software JPEG on the ESP32-S3</p>"
+    "<p>"
+    "<button onclick=\"location='/size?name=qqvga'\">QQVGA 160x120</button> "
+    "<button onclick=\"location='/size?name=qvga'\">QVGA 320x240</button> "
+    "<button onclick=\"location='/size?name=vga'\">VGA 640x480</button>"
+    "</p><p id='s' style='color:#888'></p>"
+    "<script>fetch('/stats').then(r=>r.json()).then(j=>{"
+    "document.getElementById('s').textContent="
+    "'ip '+j.ip+(j.sta?' (STA)':' (AP fallback)')+' — '+j.w+'x'+j.h;"
+    "}).catch(()=>{});</script></body></html>";
+
+static void handle_index() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+static void handle_stream() {
+  if (!g_ready) {
+    server.send(500, "text/plain", "camera not ready");
+    return;
+  }
+  WiFiClient client = server.client();
+  client.print("HTTP/1.1 200 OK\r\n"
+               "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+               "Cache-Control: no-store\r\n\r\n");
+
+  while (client.connected()) {
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      delay(20);
+      continue;
+    }
+    xSemaphoreTake(jpg_mutex, portMAX_DELAY);
+    size_t len = encode_frame_jpeg(fb);
+    xSemaphoreGive(jpg_mutex);
+    esp_camera_fb_return(fb);
+
+    if (len == 0) {
+      delay(20);
+      continue;
+    }
+    client.printf("--frame\r\nContent-Type: image/jpeg\r\n"
+                  "Content-Length: %u\r\n\r\n", (unsigned)len);
+    client.write(jpg_buf, len);
+    client.print("\r\n");
+  }
+}
+
+static void handle_frame() {
+  if (!g_ready) {
+    server.send(500, "text/plain", "camera not ready");
+    return;
+  }
+  camera_fb_t *fb = esp_camera_fb_get();
+  if (!fb) {
+    server.send(500, "text/plain", "no frame");
+    return;
+  }
+  xSemaphoreTake(jpg_mutex, portMAX_DELAY);
+  size_t len = encode_frame_jpeg(fb);
+  xSemaphoreGive(jpg_mutex);
+  esp_camera_fb_return(fb);
+
+  if (len == 0) {
+    server.send(500, "text/plain", "encode failed");
+    return;
+  }
+  WiFiClient client = server.client();
+  client.print("HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\n"
+               "Content-Length: ");
+  client.print((unsigned)len);
+  client.print("\r\n\r\n");
+  client.write(jpg_buf, len);
+}
+
+static void handle_size() {
+  String name = server.arg("name");
+  for (unsigned i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++) {
+    if (name == SIZES[i].name) {
+      g_serial_streaming = false;
+      bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h);
+      server.send(ok ? 200 : 500, "text/plain",
+                  ok ? ("OK " + name) : ("ERR " + name));
+      return;
+    }
+  }
+  server.send(400, "text/plain", "unknown size (qqvga|qvga|vga)");
+}
+
+static void handle_stats() {
+  String ip = g_wifi_sta ? WiFi.localIP().toString()
+                         : WiFi.softAPIP().toString();
+  char buf[160];
+  snprintf(buf, sizeof(buf),
+           "{\"ip\":\"%s\",\"sta\":%d,\"w\":%d,\"h\":%d,\"pid\":%04X,"
+           "\"ready\":%d}",
+           ip.c_str(), g_wifi_sta ? 1 : 0, g_w, g_h, g_pid, g_ready ? 1 : 0);
+  server.send(200, "application/json", buf);
+}
+
+// ---- serial frame protocol (v3, kept for control/fallback) ----
+static void send_serial_frame() {
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) return;
-
   uint8_t hdr[8];
   uint32_t len = fb->len;
   hdr[0] = 0xA5;
@@ -126,29 +288,30 @@ static void send_frame() {
   for (uint32_t i = 0; i < len; i++) csum += fb->buf[i];
   hdr[6] = csum & 0xFF;
   hdr[7] = (csum >> 8) & 0xFF;
-
   Serial.write(hdr, 8);
   Serial.write(fb->buf, len);
   esp_camera_fb_return(fb);
 }
 
-// ---- command handling ----
-static void handle_cmd(char *c) {
+static void handle_serial_cmd(char *c) {
   if (!strcmp(c, "PING")) {
     Serial.println("PONG");
   } else if (!strcmp(c, "INFO")) {
     Serial.printf("INFO pid=%04X w=%d h=%d bytes=%d ready=%d\n",
                   g_pid, g_w, g_h, g_w * g_h, g_ready);
+  } else if (!strcmp(c, "WIFI")) {
+    if (g_wifi_sta)
+      Serial.printf("WIFI sta ip=%s\n", WiFi.localIP().toString().c_str());
+    else
+      Serial.printf("WIFI ap ip=%s\n", WiFi.softAPIP().toString().c_str());
   } else if (!strncmp(c, "SIZE ", 5)) {
     const char *name = c + 5;
     for (unsigned i = 0; i < sizeof(SIZES) / sizeof(SIZES[0]); i++) {
       if (!strcmp(name, SIZES[i].name)) {
-        g_streaming = false;
-        if (init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h)) {
-          Serial.printf("OK SIZE %s %dx%d\n", SIZES[i].name, SIZES[i].w, SIZES[i].h);
-        } else {
-          Serial.printf("ERR SIZE %s\n", SIZES[i].name);
-        }
+        g_serial_streaming = false;
+        bool ok = init_camera_at(SIZES[i].fs, SIZES[i].w, SIZES[i].h);
+        Serial.printf("%s SIZE %s %dx%d\n", ok ? "OK" : "ERR", name,
+                      SIZES[i].w, SIZES[i].h);
         return;
       }
     }
@@ -158,10 +321,10 @@ static void handle_cmd(char *c) {
       Serial.println("ERR camera not ready");
       return;
     }
-    g_streaming = true;
+    g_serial_streaming = true;
     Serial.println("STREAMING");
   } else if (!strcmp(c, "STOP")) {
-    g_streaming = false;
+    g_serial_streaming = false;
     Serial.println("STOPPED");
   } else if (c[0]) {
     Serial.println("ERR UNKNOWN");
@@ -171,23 +334,57 @@ static void handle_cmd(char *c) {
 void setup() {
   Serial.begin(SERIAL_BAUD);
   delay(600);
-  Serial.println("BOOT v3 serial-protocol");
+  Serial.println("BOOT v4 wifi-video");
 
   pinMode(2, OUTPUT);  // heartbeat LED
 
-  // QQVGA grayscale: 19,200 bytes/frame ≈ 4.8 fps at 921600 baud
-  if (!init_camera_at(FRAMESIZE_QQVGA, 160, 120)) {
+  jpg_mutex = xSemaphoreCreateMutex();
+  jpg_buf = (uint8_t *)ps_malloc(MAX_JPEG);
+  if (!jpg_buf) {
+    Serial.println("ERR no PSRAM for JPEG buffer");
+    while (true) {
+      digitalWrite(2, !digitalRead(2));
+      delay(100);
+    }
+  }
+
+  // QVGA grayscale default — good balance of fps and detail
+  if (!init_camera_at(FRAMESIZE_QVGA, 320, 240)) {
     Serial.println("ERR camera init failed — check FPC seating");
     while (true) {
       digitalWrite(2, !digitalRead(2));
       delay(100);
     }
   }
-  Serial.printf("READY pid=%04X 160x120 gray\n", g_pid);
+  Serial.printf("READY pid=%04X 320x240 gray\n", g_pid);
+
+  wifi_start();
+
+  server.on("/", handle_index);
+  server.on("/stream", handle_stream);
+  server.on("/frame", handle_frame);
+  server.on("/size", handle_size);
+  server.on("/stats", handle_stats);
+  server.begin();
+  Serial.println("HTTP: up");
 }
 
+unsigned long last_wifi_check = 0;
+
 void loop() {
-  // drain any pending commands first (line-buffered)
+  server.handleClient();
+
+  // keep STA alive; if the link drops permanently, note it (AP fallback
+  // only engages at boot — a mid-run router reboot recovers on its own
+  // via ESP32 auto-reconnect)
+  if (g_wifi_sta && WiFi.status() != WL_CONNECTED &&
+      millis() - last_wifi_check > 30000) {
+    last_wifi_check = millis();
+    Serial.println("WIFI: link lost — reconnecting");
+    WiFi.reconnect();
+  }
+
+  // serial control protocol
   static char cmd[32];
   static int cmdlen = 0;
   while (Serial.available() > 0) {
@@ -195,7 +392,7 @@ void loop() {
     if (ch == '\n' || ch == '\r') {
       if (cmdlen > 0) {
         cmd[cmdlen] = 0;
-        handle_cmd(cmd);
+        handle_serial_cmd(cmd);
         cmdlen = 0;
       }
     } else if (cmdlen < (int)sizeof(cmd) - 1) {
@@ -203,8 +400,8 @@ void loop() {
     }
   }
 
-  if (g_streaming && g_ready) {
-    send_frame();
+  if (g_serial_streaming && g_ready) {
+    send_serial_frame();
   }
 
   digitalWrite(2, !digitalRead(2));  // heartbeat
